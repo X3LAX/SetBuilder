@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, analysis, covers, discover, export, library, planner, quality, rekordbox_usb, soundcloud, spotify, usb
+from . import ai, analysis, covers, deezer, discover, export, fix, library, planner, quality, rekordbox_usb, soundcloud, spotify, usb
 from .platform_utils import OS_NAME, open_path, reveal as reveal_path, run_in_terminal
 from .config import get_api_key, load_settings, save_settings, set_api_key
 
@@ -102,7 +102,7 @@ def enriched(p):
     rows = []
     for t in ts:
         a = t.get("analysis") or {}
-        t["bpm"] = t.get("bpm_override") or a.get("bpm") or 0
+        t["bpm"] = t.get("bpm_override") or (analysis.fold_bpm(a["bpm_raw"]) if a.get("bpm_raw") else a.get("bpm")) or 0
         t["camelot"] = t.get("key_override") or a.get("camelot") or "?"
         t["first_beat"] = a.get("first_beat", 0.0)
         t["energy"] = en.get(t["id"], 0.0)
@@ -142,8 +142,11 @@ def project_view(p):
     by = {t["id"]: t for t in ts}
     set_ids = [i for i in p.data["set"] if i in by]
     trans = [planner.transition_level(by[a], by[b]) for a, b in zip(set_ids, set_ids[1:])]
+    inset = set(set_ids)
+    pool = [t for t in ts if t["analysed"] and t["id"] not in inset]
+    info = [planner.transition_info(by[a], by[b], pool) for a, b in zip(set_ids, set_ids[1:])]
     blocks = [{"name": b["name"], "ids": [i for i in b["ids"] if i in by]} for b in p.data.get("blocks", [])]
-    return {"root": str(p.root), "name": p.data["name"], "tracks": ts, "set": set_ids, "transitions": trans,
+    return {"root": str(p.root), "name": p.data["name"], "tracks": ts, "set": set_ids, "transitions": trans, "transition_info": info,
             "blocks": blocks, "params": p.data.get("params", {}),
             "set_minutes": round(sum(by[i]["play"] for i in set_ids) / 60, 1)}
 
@@ -240,7 +243,7 @@ def ai_action(action: str, name: str):
 @app.post("/api/settings")
 def update_settings(body: dict):
     s = load_settings()
-    for k in ("remix_bonus", "windows_root", "fetch_covers", "use_ai", "ai_provider",
+    for k in ("remix_bonus", "windows_root", "xml_out_dir", "fetch_covers", "use_ai", "ai_provider",
               "codex_model", "spotify_client_id", "ai_level_names", "ai_level_similar",
               "ai_level_discover", "ai_level_discover_sort", "discover_presets"):
         if k in body:
@@ -341,9 +344,18 @@ def _preview_with_quality(sources, progress):
         q = res.get(r["src"], {})
         r["health"] = q.get("status")
         r["issues"] = [txt for _, txt in q.get("issues", [])]
+        r["codec"] = q.get("codec")
         if r["health"] == "bad":
             r["skip"] = True      # damaged files are not imported unless the user ticks them
     return rows
+
+
+@app.post("/api/import/alternatives")
+def import_alternatives(body: dict):
+    artist, title = body.get("artist", "").strip(), body.get("title", "").strip()
+    if not title:
+        raise HTTPException(400, "Titre manquant.")
+    return {"candidates": discover.alternatives(artist, title), "official": deezer.find(artist, title)}
 
 
 @app.post("/api/import/preview")
@@ -543,6 +555,52 @@ def _check_quality(p, progress, force=False):
     return {"checked": len(res), "counts": counts}
 
 
+def _fix_tracks(p, progress, tids, action, target=None):
+    tids = [t for t in tids if t in p.data["tracks"]]
+    backup, res = p.root / "Originaux", {}
+    meas = {}
+    if action == "normalize":
+        for i, tid in enumerate(tids):
+            progress(i, len(tids), "Mesure du volume")
+            try:
+                meas[tid] = fix.measure(p.path_of(tid))
+            except Exception as e:  # noqa: BLE001 - one odd file must not stop the batch
+                res[tid] = {"error": str(e)}
+        if target is None and meas:
+            lufs = sorted(m["lufs"] for m in meas.values())
+            target = max(-14.0, min(-7.0, round(lufs[len(lufs) // 2], 1)))   # median, so nothing jumps
+    try:
+        for i, tid in enumerate(tids):
+            if tid in res:
+                continue
+            progress(i, len(tids), "Égalisation" if action == "normalize" else "Réparation")
+            try:
+                src = p.path_of(tid)
+                r = (fix.normalize(src, target, backup, meas[tid]) if action == "normalize"
+                     else fix.repair(src, backup))
+                with LOCK:
+                    t = p.data["tracks"][tid]
+                    t["file"] = str(Path(r["path"]).resolve().relative_to(p.root.resolve()))
+                    t.pop("quality", None)
+                res[tid] = ({"gain": r["gain"]} if action == "normalize"
+                            else {"method": r["method"], "still_broken": r["status"] == "bad", "after": r["after"]})
+            except Exception as e:  # noqa: BLE001
+                res[tid] = {"error": str(e)}
+    finally:
+        with LOCK:
+            p.save()
+    _check_quality(p, lambda *a: None)
+    return {"target": target, "tracks": res}
+
+
+@app.post("/api/fix")
+def fix_tracks(body: dict):
+    p = project(body["root"])
+    if body.get("action") not in ("repair", "normalize"):
+        raise HTTPException(400, "Action inconnue")
+    return start_job(lambda progress: _fix_tracks(p, progress, body["tids"], body["action"], body.get("target")))
+
+
 @app.post("/api/quality")
 def check_quality(body: dict):
     p = project(body["root"])
@@ -593,6 +651,40 @@ def generate(body: dict):
             p.data.update(set=set_ids, blocks=blocks, params=params)
             p.save()
         return project_view(p)
+
+    return start_job(run)
+
+
+@app.post("/api/set/auto")
+def generate_auto(body: dict):
+    p = project(body["root"])
+    keep_ids = set(body.get("keep", []))
+
+    def run(progress):
+        ts = [t for t in enriched(p) if t["analysed"]]
+        if not ts:
+            raise ai.AIUnavailable("Lance d'abord l'analyse des morceaux.")
+        progress(0, 2, "Analyse de la bibliothèque…")
+        for t in ts:
+            if t["id"] in keep_ids:
+                t["forced"] = True   # this run only, not saved
+        auto = planner.auto_params(ts, int(p.data.get("params", {}).get("known_min", 4)))
+        params = auto["params"]
+        if not params:
+            raise ai.AIUnavailable("Aucun morceau utilisable pour un set automatique.")
+        for t in ts:
+            if t["id"] in auto["skip"]:
+                t["excluded"] = True   # this run only: row copies, the project flag is untouched
+        progress(1, 2, "Construction du set…")
+        set_ids = planner.build_set(ts, params["duration"], params["bpm_start"], params["bpm_end"], params["shape"],
+                                    params["strictness"])
+        blocks = planner.build_extended(ts, set_ids, params["known_min"], params["duration"])
+        with LOCK:
+            p.data.update(set=set_ids, blocks=blocks, params=params)
+            p.save()
+        view = project_view(p)
+        view["auto"] = {"summary": auto["summary"], "skip": [{"id": i, "reason": r} for i, r in auto["skip"].items()]}
+        return view
 
     return start_job(run)
 
@@ -900,12 +992,12 @@ def usb_export(body: dict):
         set_ids = [i for i in p.data["set"] if i in by]
         if not set_ids:
             raise ai.AIUnavailable("Génère d'abord un set.")
-        playlists = [(f"Set {round(sum(by[i]['play'] for i in set_ids) / 60)} min", set_ids)]
+        playlists = [(f"{p.data['name']} - Set {round(sum(by[i]['play'] for i in set_ids) / 60)} min", set_ids)]
         if body.get("extended", True):
             rest = [i for b in p.data.get("blocks", [])[1:] if not b["name"].startswith("À éviter")
                     for i in b["ids"] if i in by]
             if rest:
-                playlists.append(("Suite (set etendu)", rest))
+                playlists.append((f"{p.data['name']} - Suite (set etendu)", rest))
         try:
             if body.get("mode") == "rekordbox":
                 if not any(v["path"] == body["volume"] for v in usb.list_volumes()):
@@ -932,6 +1024,53 @@ def usb_eject(body: dict):
 
 # ------------------------------------------------------------ export
 
+COMMON_XML = library.MUSIC / "SetBuilder - Rekordbox.xml"
+
+
+def _xml_playlists(p, by):
+    set_ids = [i for i in p.data["set"] if i in by]
+    blocks = [{"name": b["name"], "ids": [i for i in b["ids"] if i in by]} for b in p.data.get("blocks", [])]
+    extended = [i for b in blocks for i in b["ids"]]
+    name = p.data["name"]   # project name in every playlist so sets stay distinguishable in rekordbox
+    playlists = [(f"{name} - SET {round(sum(by[i]['play'] for i in set_ids) / 60)} min", set_ids)]
+    if extended:
+        playlists.append((f"{name} - SET ETENDU (set + suite)", extended))
+    return set_ids, blocks, extended, playlists
+
+
+def _write_common_xml(add=None, remove=None):
+    """Rebuild the shared XML from every project the user added to it (always the same path for rekordbox)."""
+    s = load_settings()
+    roots = [r for r in s.get("xml_projects", []) if r != str(remove)]
+    if add and str(add) not in roots:
+        roots.append(str(add))
+    entries, kept = [], []
+    for r in roots:
+        try:
+            p = project(r)
+        except Exception:  # noqa: BLE001 - project folder moved or deleted: drop it from the shared XML
+            continue
+        ts = enriched(p)
+        by = {t["id"]: t for t in ts}
+        entries.append((p, ts, _xml_playlists(p, by)[3]))
+        kept.append(r)
+    s["xml_projects"] = kept
+    save_settings(s)
+    export.rekordbox_xml_multi(entries, COMMON_XML)
+    return COMMON_XML
+
+
+@app.get("/api/export/common")
+def common_xml_info():
+    return {"path": str(COMMON_XML), "projects": load_settings().get("xml_projects", [])}
+
+
+@app.post("/api/export/common/remove")
+def common_xml_remove(body: dict):
+    _write_common_xml(remove=body["root"])
+    return common_xml_info()
+
+
 @app.post("/api/export")
 def do_export(body: dict):
     p = project(body["root"])
@@ -939,19 +1078,19 @@ def do_export(body: dict):
     ts = enriched(p)
     by = {t["id"]: t for t in ts}
     name = library.safe_filename(p.data["name"])
-    set_ids = [i for i in p.data["set"] if i in by]
-    blocks = [{"name": b["name"], "ids": [i for i in b["ids"] if i in by]} for b in p.data.get("blocks", [])]
-    extended = [i for b in blocks for i in b["ids"]]
-    playlists = [(f"01 - SET {round(sum(by[i]['play'] for i in set_ids) / 60)} min", set_ids)]
-    if extended:
-        playlists.append(("02 - SET ETENDU (set + suite)", extended))
+    set_ids, blocks, extended, playlists = _xml_playlists(p, by)
     out = p.root / "Export"
     out.mkdir(exist_ok=True)
+    xml_out = Path(body["out_dir"]).expanduser() if body.get("out_dir") else out   # separate XMLs only
+    if not xml_out.is_dir():
+        raise HTTPException(400, f"Dossier introuvable : {xml_out}")
     files = []
-    if body.get("mac", True):
-        f = out / f"{name} - Rekordbox.xml"; export.rekordbox_xml(p, ts, playlists, f); files.append(str(f))
+    if body.get("common"):
+        f = _write_common_xml(add=p.root); files.append(str(f))
+    elif body.get("mac", True):
+        f = xml_out / f"{name} - Rekordbox.xml"; export.rekordbox_xml(p, ts, playlists, f); files.append(str(f))
     if body.get("windows"):
-        f = out / f"{name} - Rekordbox Windows.xml"
+        f = xml_out / f"{name} - Rekordbox Windows.xml"
         export.rekordbox_xml(p, ts, playlists, f, windows_root=s["windows_root"]); files.append(str(f))
     if body.get("m3u", True):
         # m3u paths are relative to the project folder

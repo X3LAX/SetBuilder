@@ -210,6 +210,21 @@ def find_on_soundcloud(artist, title):
     return ""
 
 
+def alternatives(artist, title, entries=None):
+    """Up to 5 SoundCloud versions of a track (to replace a damaged file): plausible length, same core title."""
+    want = library.core_title(title)
+    out = []
+    for e in (entries or _entries)(f"scsearch8:{artist} {title}"):
+        c = to_candidate(e, "alt")
+        if not c or not MIN_SEC <= c["duration"] <= MAX_SEC:
+            continue
+        c["artist"], t = parse_title(c["title"], c["uploader"])
+        if want and want not in library.core_title(t):
+            continue
+        out.append({k: c[k] for k in ("url", "title", "artist", "uploader", "duration", "plays", "cover")})
+    return out[:5]
+
+
 def resolve_seeds(seeds, project=None):
     """[{url}|{id}] -> [{artist, title, url, genre, tags}]."""
     out = []

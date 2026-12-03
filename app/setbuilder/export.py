@@ -21,33 +21,41 @@ def _location_windows(path, project_root, windows_root):
 
 def rekordbox_xml(project, tracks, playlists, out, windows_root=None):
     """tracks: enriched track dicts; playlists: [(name, [ids])]."""
+    rekordbox_xml_multi([(project, tracks, playlists)], out, windows_root)
+
+
+def rekordbox_xml_multi(entries, out, windows_root=None):
+    """One XML holding several projects, each in its own playlist folder. entries: [(project, tracks, playlists)]."""
     root = ET.Element("DJ_PLAYLISTS", Version="1.0.0")
     ET.SubElement(root, "PRODUCT", Name="rekordbox", Version="7", Company="AlphaTheta")
-    col = ET.SubElement(root, "COLLECTION", Entries=str(len(tracks)))
-    num = {}
-    for n, t in enumerate(tracks, 1):
-        num[t["id"]] = str(n)
-        p = project.root / t["file"]
-        title, artist = t["title"] or p.stem, t["artist"] or ""
-        loc = (_location_windows(p, project.root, windows_root) if windows_root else _location_local(p))
-        attrs = {
-            "TrackID": str(n), "Name": title, "Artist": artist, "Album": project.data["name"],
-            "Genre": t.get("genre") or "", "Kind": t.get("kind") or "", "Size": str(p.stat().st_size),
-            "TotalTime": str(int(t.get("duration") or 0)), "DateAdded": time.strftime("%Y-%m-%d"),
-            "BitRate": str(t.get("bitrate") or 0), "SampleRate": str(t.get("sample_rate") or 44100),
-            "Location": loc,
-        }
-        if t.get("bpm"):
-            # reference only: no TEMPO / POSITION_MARK so rekordbox analyses grid, key and cues itself
-            attrs["Comments"] = f"{t['bpm']:g} BPM - {t['camelot']}"
-        ET.SubElement(col, "TRACK", attrs)
+    col = ET.SubElement(root, "COLLECTION", Entries=str(sum(len(t) for _, t, _ in entries)))
     pl = ET.SubElement(root, "PLAYLISTS")
-    rootnode = ET.SubElement(pl, "NODE", Type="0", Name="ROOT", Count="1")
-    folder = ET.SubElement(rootnode, "NODE", Type="0", Name=project.data["name"], Count=str(len(playlists)))
-    for name, ids in playlists:
-        node = ET.SubElement(folder, "NODE", Name=name, Type="1", KeyType="0", Entries=str(len(ids)))
-        for i in ids:
-            ET.SubElement(node, "TRACK", Key=num[i])
+    rootnode = ET.SubElement(pl, "NODE", Type="0", Name="ROOT", Count=str(len(entries)))
+    n = 0
+    for project, tracks, playlists in entries:
+        num = {}
+        for t in tracks:
+            n += 1
+            num[t["id"]] = str(n)
+            p = project.root / t["file"]
+            title, artist = t["title"] or p.stem, t["artist"] or ""
+            loc = (_location_windows(p, project.root, windows_root) if windows_root else _location_local(p))
+            attrs = {
+                "TrackID": str(n), "Name": title, "Artist": artist, "Album": project.data["name"],
+                "Genre": t.get("genre") or "", "Kind": t.get("kind") or "", "Size": str(p.stat().st_size),
+                "TotalTime": str(int(t.get("duration") or 0)), "DateAdded": time.strftime("%Y-%m-%d"),
+                "BitRate": str(t.get("bitrate") or 0), "SampleRate": str(t.get("sample_rate") or 44100),
+                "Location": loc,
+            }
+            if t.get("bpm"):
+                # reference only: no TEMPO / POSITION_MARK so rekordbox analyses grid, key and cues itself
+                attrs["Comments"] = f"{t['bpm']:g} BPM - {t['camelot']}"
+            ET.SubElement(col, "TRACK", attrs)
+        folder = ET.SubElement(rootnode, "NODE", Type="0", Name=project.data["name"], Count=str(len(playlists)))
+        for name, ids in playlists:
+            node = ET.SubElement(folder, "NODE", Name=name, Type="1", KeyType="0", Entries=str(len(ids)))
+            for i in ids:
+                ET.SubElement(node, "TRACK", Key=num[i])
     ET.indent(root, "  ")
     ET.ElementTree(root).write(out, encoding="UTF-8", xml_declaration=True)
 

@@ -29,6 +29,7 @@ MIX_WORDS = r"remix|edit|mix|vip|mashup|bootleg|rework|flip|version|extended|dub
 
 def clean_text(s):
     s = unicodedata.normalize("NFC", s or "")
+    s = re.sub(r"[\x00-\x1f]+", ", ", s.strip("\x00"))   # ID3 multi-value tags are null-separated
     s = s.replace("_", " ").replace("，", ", ").replace("／", "/").replace("｜", "|")
     for pat in JUNK:
         s = re.sub(pat, " ", s, flags=re.I)
@@ -88,7 +89,7 @@ def identifiable(artist, title):
 
 
 def safe_filename(s):
-    s = re.sub(r'[/\\:*?"<>|]', "-", s)
+    s = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "-", s)
     return re.sub(r"\s+", " ", s).strip(" .")[:180]
 
 

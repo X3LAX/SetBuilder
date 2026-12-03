@@ -95,8 +95,8 @@ function flags(t) {
 function healthChip(t) {
   if (!t.health || t.health === "ok") return t.health === "ok" ? `<span class="chip ok" title="Fichier vérifié : complet et lisible">✓ fichier OK</span>` : "";
   const tip = esc((t.issues || []).join(" · "));
-  return t.health === "bad" ? `<span class="chip bad" title="${tip}">⚠ fichier abîmé</span>`
-    : `<span class="chip warn" title="${tip}">${esc(shortIssue(t.issues))}</span>`;
+  return t.health === "bad" ? `<span class="chip bad why" style="cursor:pointer" title="${tip} (clique pour le détail)">⚠ fichier abîmé</span>`
+    : `<span class="chip warn why" style="cursor:pointer" title="${tip} (clique pour le détail)">${esc(shortIssue(t.issues))}</span>`;
 }
 function shortIssue(issues = []) {
   const i = issues[0] || "";
@@ -108,6 +108,7 @@ function shortIssue(issues = []) {
   if (i.includes("erreur")) return "petites erreurs";
   return "à vérifier";
 }
+const issueList = issues => `<ul style="margin:6px 0 6px 18px">${(issues || []).map(i => `<li>${esc(i)}</li>`).join("")}</ul>`;
 // Show a file selected in a Finder / Explorer window.
 const FM = () => (S.state && S.state.os === "windows") ? "l'Explorateur" : "le Finder";
 const reveal = path => api("/api/reveal", { path });
@@ -200,19 +201,41 @@ function renderImport() {
         <td class="name"><div class="t" title="${esc(r.src)}">${esc(r.rel)}</div><div class="a">${esc(r.folder)}</div></td>
         <td><input type="text" class="ia" value="${esc(r.artist)}"></td><td><input type="text" class="it" value="${esc(r.title)}"></td>
         <td class="num muted">${fmt(r.duration)}</td>
-        <td>${r.by_ai ? `<span class="chip ai">IA</span>` : ""}${r.confident ? "" : `<span class="chip warn">à vérifier</span>`}${r.dup_of ? `<span class="chip warn">doublon</span>` : ""}${r.has_cover ? "" : `<span class="chip">sans pochette</span>`}${r.duration < 110 ? `<span class="chip bad">extrait</span>` : ""}${healthChip(r)}</td></tr>`).join("")}</tbody></table></div>` : ""}`;
+        <td>${r.by_ai ? `<span class="chip ai">IA</span>` : ""}${r.confident ? "" : `<span class="chip warn">à vérifier</span>`}${r.dup_of ? `<span class="chip warn">doublon</span>` : ""}${r.has_cover ? "" : `<span class="chip">sans pochette</span>`}${r.duration < 110 ? `<span class="chip bad">extrait</span>` : ""}${healthChip(r)}</td></tr>${impX[r.src]?.open ? impDetail(r) : ""}`).join("")}</tbody></table></div>` : ""}`;
   $("#iFolders").onclick = async () => scanSources(await pickFolders(true));
   $("#iFiles").onclick = async () => scanSources(await pickFiles());
   $("#iSc").onclick = () => go("soundcloud");
   bindDrop($("#iDrop"));
   if (!rows) return;
-  $$("tbody tr").forEach(tr => {
+  $$("tbody tr[data-i]").forEach(tr => {
     const r = rows[tr.dataset.i];
+    if ($(".why", tr)) $(".why", tr).onclick = () => { const x = impX[r.src] = impX[r.src] || {}; x.open = !x.open; renderImport(); };
     $(".inc", tr).onchange = e => { r.skip = !e.target.checked; $("#iRun").textContent = `Importer ${rows.filter(x => !x.skip).length} morceaux`; };
     $(".ia", tr).oninput = e => r.artist = e.target.value;
     $(".it", tr).oninput = e => r.title = e.target.value;
     $(".finder", tr).onclick = () => reveal(r.src);
     $(".pv", tr).onclick = () => player.playUrl(`/api/preview-audio?path=${encodeURIComponent(r.src)}`, r.title || r.rel, r.artist || r.folder);
+  });
+  $$(".xrow").forEach(tr => {
+    const r = rows[tr.dataset.x], x = impX[r.src];
+    $$(".dprev", tr).forEach(b => b.onclick = () => discAudio.toggle(b.dataset.url));
+    if ($(".alt", tr)) $(".alt", tr).onclick = async () => {
+      x.busy = true; x.err = ""; renderImport();
+      try { x.alts = await api("/api/import/alternatives", { artist: r.artist, title: r.title }); }
+      catch (e) { x.err = String(e?.message || e); }
+      x.busy = false; renderImport();
+    };
+    $$(".altdl", tr).forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      try {
+        const res = await job("/api/soundcloud", { root: S.proj.root, url: b.dataset.url }, "Téléchargement SoundCloud");
+        if (!res.count) return toast(res.errors?.[0] || "Rien de nouveau à télécharger (déjà téléchargé ?).", true);
+        const known = new Set((S.rows || []).map(y => y.src));
+        S.rows = S.rows.concat(res.rows.filter(y => !known.has(y.src)));
+        r.skip = true; x.open = false; renderImport(); toast("Version téléchargée, ajoutée à la liste ; le fichier abîmé est décoché.");
+      } catch (e) { toast(String(e?.message || e), true); }
+      b.disabled = false;
+    });
   });
   $("#iClear").onclick = () => { S.rows = null; renderImport(); };
   $("#iAI").onclick = async () => { S.rows = await job("/api/import/ai", { rows }, "L'IA corrige les noms douteux"); renderImport(); toast("Noms corrigés : vérifie les lignes encore « à vérifier »."); };
@@ -224,6 +247,20 @@ function renderImport() {
     await job("/api/quality", { root: S.proj.root }, "Contrôle des fichiers").catch(() => {});
     await loadProject(S.proj.root); go("library");
   };
+}
+
+const impX = {};   // per import row (by source path): detail open, alternatives found
+function impDetail(r) {
+  const x = impX[r.src], a = x.alts;
+  const info = [r.codec, r.bitrate ? `${r.bitrate} kbps` : "", r.duration ? fmt(r.duration) : ""].filter(Boolean).join(" · ");
+  return `<tr class="xrow" data-x="${S.rows.indexOf(r)}"><td></td><td></td><td colspan="5">
+    <b>${r.health === "bad" ? "Pourquoi ce fichier est abîmé" : "À vérifier"}</b>${info ? ` <span class="muted">(${esc(info)})</span>` : ""}${issueList(r.issues)}
+    ${r.health === "bad" ? `<div class="row"><button class="btn small alt" ${x.busy ? "disabled" : ""}>${x.busy ? "Recherche…" : "Trouver une autre version"}</button>${x.err ? `<span class="muted">${esc(x.err)}</span>` : ""}</div>` : ""}
+    ${a ? `${a.official ? `<div class="muted" style="margin-top:6px">Sortie officielle trouvée sur Deezer : ${esc(a.official.title)}${a.official.url ? ` (<a href="${esc(a.official.url)}" target="_blank" rel="noopener">lien</a>)` : ""}</div>` : ""}
+      ${a.candidates.map(c => `<div class="row" style="margin-top:6px"><button class="icon dprev" data-url="${esc(c.url)}" title="Écouter un extrait">▶</button>
+        <span style="flex:1"><b>${esc(c.title)}</b> <span class="muted">${esc(c.uploader)} · ${fmt(c.duration)} · ▶ ${compact(c.plays)}</span></span>
+        <button class="btn small altdl" data-url="${esc(c.url)}">Télécharger à la place</button></div>`).join("") || `<div class="muted" style="margin-top:6px">Aucune autre version trouvée sur SoundCloud.</div>`}` : ""}
+  </td></tr>`;
 }
 
 async function scanSources(sources) {
@@ -259,6 +296,7 @@ function renderLibrary() {
     .sort((a, b) => { const x = a[sk], y = b[sk]; return (typeof x === "string" ? x.localeCompare(y) : (x || 0) - (y || 0)) * sd; });
   const nA = ts.filter(t => t.analysed).length, nC = ts.filter(t => !t.has_cover).length, inSet = new Set(P.set);
   const has = S.state?.ai?.ok;
+  const sel = S.sel = new Set([...(S.sel || [])].filter(id => ts.some(t => t.id === id)));
   const th = (k, l) => `<th class="sort" data-k="${k}">${l}${sk === k ? (sd > 0 ? " ↑" : " ↓") : ""}</th>`;
   $("#view").innerHTML = `
     ${ts.length && nA < ts.length ? `<div class="banner warn"><b>${ts.length - nA} morceaux pas encore analysés.</b><span>BPM, tonalité et énergie sont nécessaires pour créer le set.</span><span class="spacer"></span><button class="btn primary" id="lAn2">Analyser maintenant</button></div>` : ""}
@@ -275,13 +313,15 @@ function renderLibrary() {
       <button class="btn" id="lCov" ${nC ? "" : "disabled"}>Pochettes manquantes (${nC})</button>
       <button class="btn" id="lFix">Ranger les noms</button>
       <button class="btn" id="lQ">Vérifier les fichiers</button>
+      <button class="btn" id="lRep" ${sel.size ? "" : "disabled"} title="Coche des morceaux d'abord. Répare l'en-tête, l'extension ou les erreurs de lecture. Originaux gardés dans Originaux/">Réparer${sel.size ? ` (${sel.size})` : ""}</button>
+      <button class="btn" id="lNorm" ${sel.size ? "" : "disabled"} title="Coche des morceaux d'abord. Gain linéaire seul (sans compression), vers le volume médian de la sélection. L'Auto Gain de rekordbox / XDJ n'est pas modifié. Originaux gardés dans Originaux/">Égaliser le volume${sel.size ? ` (${sel.size})` : ""}</button>
       <button class="btn" id="lKnown" ${has ? "" : "disabled title='Connecte ton abonnement Claude ou une clé API dans Réglages'"}>✦ Titres connus (IA)</button>
       <button class="btn" id="lAdd">+ Importer</button><button class="btn" id="lDir" title="Ouvrir le dossier des morceaux">Ouvrir le dossier</button></div></div>
     <div class="row" style="margin-bottom:10px"><input id="lQ" type="text" placeholder="Rechercher…" value="${esc(S.filter)}" style="width:280px">
       <span class="muted">Clique sur un nom pour le modifier · ★ = à quel point le titre est connu (modifiable)</span></div>
-    ${ts.length ? `<table><thead><tr><th></th><th></th>${th("artist", "Morceau")}${th("bpm", "BPM")}${th("camelot", "Clé")}${th("energy", "Énergie")}${th("duration", "Durée")}${th("known", "Connu")}<th>Infos</th><th></th></tr></thead>
+    ${ts.length ? `<table><thead><tr><th><input type="checkbox" id="lSelAll" ${list.length && list.every(t => sel.has(t.id)) ? "checked" : ""} title="Tout cocher"></th><th></th>${th("artist", "Morceau")}${th("bpm", "BPM")}${th("camelot", "Clé")}${th("energy", "Énergie")}${th("duration", "Durée")}${th("known", "Connu")}<th>Infos</th><th></th></tr></thead>
     <tbody>${list.map(t => `<tr data-id="${t.id}">
-      <td><button class="icon play" title="Écouter">▶</button></td><td>${thumb(t)}</td>
+      <td><input type="checkbox" class="lsel" ${sel.has(t.id) ? "checked" : ""}> <button class="icon play" title="Écouter">▶</button></td><td>${thumb(t)}</td>
       <td class="name"><div class="t edit" title="Modifier">${esc(t.title)}</div><div class="a edit">${esc(t.artist) || "<i>artiste inconnu</i>"}</div></td>
       <td class="num">${t.bpm ? t.bpm.toFixed(t.bpm % 1 ? 1 : 0) : "—"}</td><td>${t.analysed ? keyChip(t.camelot) : "—"}</td>
       <td>${t.analysed ? eBar(t.energy) : ""}</td><td class="num muted">${fmt(t.duration)}</td>
@@ -313,6 +353,22 @@ function renderLibrary() {
     const run = async useAI => { closeModal(); const r = await job("/api/tracks/fix-names", { root: P.root, ai: useAI }, "Rangement des noms"); toast(`${r.changed} fichiers renommés.`); refresh(); };
     $("#fxA", c).onclick = () => run(false); $("#fxB", c).onclick = () => run(true); $("#fxC", c).onclick = closeModal;
   };
+  const runFix = async (tids, action) => {
+    const r = await job("/api/fix", { root: P.root, tids, action }, action === "repair" ? "Réparation" : "Égalisation du volume");
+    const v = Object.values(r.tracks), err = v.filter(x => x.error).length;
+    let msg;
+    if (action === "repair") {
+      const ko = v.filter(x => x.still_broken).length, ok = v.filter(x => x.method && x.method !== "none" && !x.still_broken).length;
+      msg = `${ok} réparé${ok > 1 ? "s" : ""}${ko ? `, ${ko} irréparable${ko > 1 ? "s" : ""} → Trouver une autre version` : ""}${err ? `, ${err} en erreur` : ""}.`;
+    } else {
+      const n = v.filter(x => x.gain).length;
+      msg = `${n} morceau${n > 1 ? "x" : ""} égalisé${n > 1 ? "s" : ""} à ${r.target} LUFS, originaux dans Originaux/${err ? ` (${err} en erreur)` : ""}.`;
+    }
+    toast(msg, !!err); await loadProject(P.root); renderLibrary();
+  };
+  $("#lRep").onclick = () => runFix([...sel], "repair");
+  $("#lNorm").onclick = () => runFix([...sel], "normalize");
+  $("#lSelAll").onchange = e => { list.forEach(t => e.target.checked ? sel.add(t.id) : sel.delete(t.id)); renderLibrary(); };
   $("#lKnown").onclick = async () => { const r = await job("/api/known/ai", { root: P.root }, "L'IA note les titres connus"); toast(`${r.rated} morceaux notés.`); refresh(); };
   $("#lAdd").onclick = () => go("import");
   $("#lDir").onclick = () => api("/api/open", { path: `${P.root}/Tracks` });
@@ -320,11 +376,17 @@ function renderLibrary() {
   $$("tbody tr").forEach(tr => {
     const t = tmap[tr.dataset.id];
     $(".play", tr).onclick = () => player.play(t);
+    $(".lsel", tr).onchange = e => { e.target.checked ? sel.add(t.id) : sel.delete(t.id); renderLibrary(); };
     const upd = async body => { S.proj = await api("/api/tracks/update", { root: P.root, id: t.id, ...body }); renderLibrary(); };
     $(".kn", tr).onchange = e => upd({ known: +e.target.value });
     $(".force", tr).onclick = () => upd({ forced: !t.forced, excluded: false });
     $(".excl", tr).onclick = () => upd({ excluded: !t.excluded, forced: false });
     $(".finder", tr).onclick = () => reveal(trackPath(t));
+    if ($(".why", tr)) $(".why", tr).onclick = () => {
+      const c = modal(`<h2>${esc(t.artist)} — ${esc(t.title)}</h2>${issueList(t.issues)}<div class="row"><button class="btn small" id="wR" title="Répare l'en-tête, l'extension ou les erreurs de lecture. Original gardé dans Originaux/">Réparer</button><button class="btn small" id="wF">Afficher dans ${FM()}</button><span class="spacer"></span><button class="btn" id="wX">Fermer</button></div>`);
+      $("#wR", c).onclick = () => { closeModal(); runFix([t.id], "repair"); };
+      $("#wF", c).onclick = () => reveal(trackPath(t)); $("#wX", c).onclick = closeModal;
+    };
     $(".cov", tr).onclick = async () => { const img = await pickImage(); if (img) { S.proj = await api("/api/covers/set", { root: P.root, id: t.id, image: img }); renderLibrary(); } };
     $(".toset", tr).onclick = () => addToSet(t);
     $$(".edit", tr).forEach(el => el.onclick = () => editTrack(t));
@@ -360,6 +422,7 @@ async function addToSet(t) {
 
 function renderSet() {
   const P = S.proj, tm = byId(), pr = Object.assign({ duration: 90, bpm_start: 122, bpm_end: 129, shape: "progressive", strictness: "normale", known_min: 4 }, P.params);
+  const au = S.auto?.root === P.root ? S.auto : null;
   const analysed = P.tracks.filter(t => t.analysed);
   if (!analysed.length) { $("#title").textContent = `Set — ${P.name}`; $("#view").innerHTML = `<div class="empty"><b>Analyse d'abord tes morceaux</b>Bibliothèque → « Analyser ».</div>`; return; }
   const bpms = analysed.map(t => t.bpm).sort((a, b) => a - b);
@@ -376,14 +439,19 @@ function renderSet() {
       <td class="num"><button class="icon play" title="Écouter">▶</button><button class="icon mix" title="Pré-écouter la transition vers le suivant" ${i + 1 < P.set.length ? "" : "disabled"}>⇄</button>
       <button class="icon rep" title="Remplacer par un morceau compatible">↻</button><button class="icon lock ${i <= S.lock ? "on" : ""}" title="Garder le début du set jusqu'ici lors d'une nouvelle génération">🔒</button>
       <button class="icon del" title="Retirer du set">✕</button><button class="icon finder" title="Afficher dans ${FM()}">⌕</button></td></tr>
-      ${tr ? `<tr class="trans"><td></td><td colspan="9"><span class="tdot ${tr}">${{ ok: "● enchaînement OK", moyen: "● enchaînement possible", clash: "● clash de tonalité ou de tempo" }[tr]}</span></td></tr>` : ""}`;
+      ${tr ? `<tr class="trans"><td></td><td colspan="9"><span class="tdot ${tr} why" data-ti="${i}" style="cursor:pointer" title="Pourquoi ?">${{ ok: "● enchaînement OK", moyen: "● enchaînement possible", clash: "● clash de tonalité ou de tempo" }[tr]}</span></td></tr>` : ""}`;
   }).join("");
   const clashes = P.transitions.filter(x => x === "clash").length;
   const badInSet = P.set.filter(i => tm[i]?.health === "bad");
   $("#view").innerHTML = `
+    ${S.undoEx?.root === P.root ? `<div class="banner"><b>« ${esc(tm[S.undoEx.ex]?.title || "")} » exclu, set refait.</b><span class="spacer"></span><button class="btn small" id="exUndo">Annuler</button><button class="icon" id="exX" title="Fermer">✕</button></div>` : ""}
     ${badInSet.length ? `<div class="banner warn"><b>${badInSet.length} fichier(s) abîmé(s) dans ce set</b><span>${badInSet.map(i => esc(tm[i].title)).join(", ")} : remplace-les (↻) ou clique sur « Regénérer le set ».</span></div>` : ""}
     <div class="grid2">
       <div class="panel params"><h2>Réglages du set</h2>
+        <div class="row" style="gap:6px"><button class="btn small ${S.autoMode === false ? "" : "primary"}" id="mAuto">Automatique</button><button class="btn small ${S.autoMode === false ? "primary" : ""}" id="mMan">Réglages manuels</button></div>
+        <div id="autoBox" ${S.autoMode === false ? "hidden" : ""}><p class="hint">Choisit seul le groupe de tempo et la durée, et écarte les morceaux hors sujet.</p>
+        <button class="btn primary" id="aGo">Faire le set automatiquement</button></div>
+        <div id="manBox" ${S.autoMode === false ? "" : "hidden"}>
         <label class="field">Durée : <b id="dV">${fmtH(pr.duration)}</b><input type="range" id="pD" min="30" max="300" step="5" value="${pr.duration}"></label>
         <div class="two"><label class="field">BPM de départ<input type="number" id="pS" value="${pr.bpm_start}" step="0.5"></label>
         <label class="field">BPM d'arrivée<input type="number" id="pE" value="${pr.bpm_end}" step="0.5"></label></div>
@@ -393,7 +461,7 @@ function renderSet() {
         <label class="field">Titre « connu » à partir de<select id="pK">${[2, 3, 4, 5, 6, 7].map(k => `<option ${k == pr.known_min ? "selected" : ""}>${k}</option>`).join("")}</select></label>
         <button class="btn primary" id="pGo">${P.set.length ? "Regénérer le set" : "Générer le set"}</button>
         ${S.lock >= 0 ? `<div class="muted" style="font-size:12px">🔒 Les ${S.lock + 1} premiers morceaux seront gardés. <a href="#" id="unlock">Déverrouiller</a></div>` : ""}
-      </div>
+      </div></div>
       <div class="panel"><div class="row" style="margin-bottom:8px"><h2 style="margin:0">Courbe du set</h2><span class="spacer"></span>
         <span class="muted"><span style="color:var(--accent)">●</span> BPM <span style="color:var(--blue);margin-left:10px">▮</span> énergie <span style="color:var(--muted);margin-left:10px">┄</span> cible</span></div>
         <canvas id="chart"></canvas>
@@ -401,6 +469,10 @@ function renderSet() {
         <div class="stat"><b>${P.set.filter(i => tm[i].known >= pr.known_min).length}</b><span>titres connus</span></div>
         <div class="stat"><b style="color:${clashes ? "var(--bad)" : "var(--ok)"}">${clashes}</b><span>clash</span></div></div></div>
     </div>
+    ${au ? `<div class="banner"><b>${au.summary.kept} morceaux · ${au.summary.bpm[0]}–${au.summary.bpm[1]} BPM · ${fmtH(au.summary.duration)} · ${au.skip.length} écartés</b></div>` : ""}
+    ${au?.skip.length ? `<details class="panel fold" id="skipBox"><summary><h2>Écartés par le filtre</h2><span class="muted">${au.skip.length} morceaux</span></summary>
+      <table><tbody>${au.skip.filter(x => tm[x.id]).map(x => `<tr data-id="${x.id}"><td style="width:30px"><button class="icon play">▶</button></td><td class="name"><div class="t">${esc(tm[x.id].title)}</div><div class="a">${esc(tm[x.id].artist)}</div></td>
+      <td class="num" style="width:60px">${tm[x.id].bpm}</td><td style="width:60px">${keyChip(tm[x.id].camelot)}</td><td class="muted">${esc(x.reason)}</td><td><button class="btn small reint">Réintégrer</button></td></tr>`).join("")}</tbody></table></details>` : ""}
     <div class="panel" id="artPanel"></div>
     ${P.set.length ? `<div class="panel"><table><thead><tr><th>#</th><th>Début</th><th></th><th>Morceau</th><th>BPM</th><th>Clé</th><th>Énergie</th><th>Connu</th><th></th><th></th></tr></thead><tbody id="setBody">${rows}</tbody></table></div>
     ${P.blocks.length > 1 ? `<details class="panel fold"><summary><h2>Set étendu</h2><span class="muted">${P.blocks.slice(1).reduce((n, b) => n + b.ids.length, 0)} morceaux de plus</span></summary>
@@ -410,12 +482,29 @@ function renderSet() {
       <table><tbody>${b.ids.map(i => tm[i]).filter(Boolean).map(t => `<tr data-id="${t.id}"><td style="width:30px"><button class="icon play">▶</button></td><td class="name"><div class="t">${esc(t.artist)} — ${esc(t.title)}</div></td><td class="num" style="width:60px">${t.bpm}</td><td style="width:60px">${keyChip(t.camelot)}</td><td style="width:90px">${stars(t.known)}</td><td style="width:30px"><button class="icon finder" title="Afficher dans ${FM()}">⌕</button></td></tr>`).join("")}</tbody></table></div>`).join("")}</details>` : ""}`
       : `<div class="empty"><b>Pas encore de set</b>Règle la durée et le tempo, puis « Générer le set ».</div>`}`;
   $("#pSh").value = pr.shape; $("#pH").value = pr.strictness;
+  $("#mAuto").onclick = () => { S.autoMode = true; renderSet(); };
+  $("#mMan").onclick = () => { S.autoMode = false; renderSet(); };
+  const runAuto = async keep => {
+    const { auto, ...v } = await job("/api/set/auto", { root: P.root, keep }, "Set automatique");
+    S.auto = { root: P.root, keep, ...auto }; S.proj = v;
+    toast(`Set de ${v.set.length} morceaux (${fmtH(v.set_minutes)}).`); renderSet();
+  };
+  $("#aGo").onclick = () => runAuto([]);
+  $$(".reint", $("#view")).forEach(b => b.onclick = () => runAuto([...au.keep, b.closest("tr").dataset.id]));
+  $$("#skipBox .play").forEach(b => b.onclick = () => player.play(tm[b.closest("tr").dataset.id]));
   $("#pD").oninput = e => $("#dV").textContent = fmtH(+e.target.value);
   $("#pGo").onclick = async () => {
     const params = { duration: +$("#pD").value, bpm_start: +$("#pS").value, bpm_end: +$("#pE").value, shape: $("#pSh").value, strictness: $("#pH").value, known_min: +$("#pK").value };
     S.proj = await job("/api/set/generate", { root: P.root, params, keep_prefix: S.lock + 1 }, "Construction du set");
     toast(`Set de ${S.proj.set.length} morceaux (${fmtH(S.proj.set_minutes)}).`); renderSet();
   };
+  if ($("#exX")) $("#exX").onclick = () => { S.undoEx = null; renderSet(); };
+  if ($("#exUndo")) $("#exUndo").onclick = async () => {
+    const u = S.undoEx; S.undoEx = null;
+    await api("/api/tracks/update", { root: P.root, id: u.ex, excluded: false });
+    S.proj = await api("/api/set/save", { root: P.root, set: u.set }); toast("Set restauré."); renderSet();
+  };
+  $$(".why", $("#setBody")).forEach(el => el.onclick = () => transDialog(+el.dataset.ti, pr));
   if ($("#unlock")) $("#unlock").onclick = e => { e.preventDefault(); S.lock = -1; renderSet(); };
   if ($("#ext")) $("#ext").onclick = async () => { S.proj = await job("/api/set/extend", { root: P.root }, "Calcul de la suite"); renderSet(); };
   drawChart(pr);
@@ -482,6 +571,31 @@ async function renderArtists() {
   draw();
 }
 
+function transDialog(i, pr) {
+  const P = S.proj, tm = byId(), a = tm[P.set[i]], b = tm[P.set[i + 1]], inf = P.transition_info[i];
+  const lv = { ok: "enchaînement OK", moyen: "enchaînement possible", clash: "clash de tonalité ou de tempo" }[inf.level];
+  const c = modal(`<h2>${esc(a.title)} → ${esc(b.title)}</h2><p><span class="tdot ${inf.level}">● ${lv}</span></p>
+    <h3>Pourquoi</h3><ul>${inf.why.map(w => `<li>${esc(w)}</li>`).join("")}</ul>
+    ${inf.tips.length ? `<h3>Conseils</h3><ul>${inf.tips.map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
+    ${inf.bridges.length ? `<h3>Morceaux passerelles</h3><table><tbody>${inf.bridges.map(id => tm[id]).map(t => `<tr data-id="${t.id}"><td><button class="icon play">▶</button></td>
+      <td class="name"><div class="t">${esc(t.artist)} — ${esc(t.title)}</div></td><td class="num">${t.bpm}</td><td>${keyChip(t.camelot)}</td><td><button class="btn small ins">Insérer entre les deux</button></td></tr>`).join("")}</tbody></table>` : ""}
+    <div class="row" style="margin-top:12px">${inf.level !== "ok" ? `<button class="btn" id="xB">Exclure ${esc(b.title)} et refaire le set</button><button class="btn" id="xA">Exclure ${esc(a.title)} et refaire le set</button>` : ""}
+    <span class="spacer"></span><button class="btn" id="rC">Fermer</button></div>`);
+  $("#rC", c).onclick = closeModal;
+  $$("tr[data-id]", c).forEach(tr => {
+    $(".play", tr).onclick = () => player.play(tm[tr.dataset.id]);
+    $(".ins", tr).onclick = async () => { const s = [...P.set]; s.splice(i + 1, 0, tr.dataset.id); S.proj = await api("/api/set/save", { root: P.root, set: s }); closeModal(); renderSet(); };
+  });
+  const excl = async t => {
+    closeModal(); const prev = [...P.set];
+    await api("/api/tracks/update", { root: P.root, id: t.id, excluded: true, forced: false });
+    try { S.proj = await job("/api/set/generate", { root: P.root, params: pr }, "Construction du set"); }
+    catch (e) { await api("/api/tracks/update", { root: P.root, id: t.id, excluded: false }); return; }
+    S.undoEx = { set: prev, ex: t.id, root: S.proj.root }; renderSet();
+  };
+  if ($("#xB", c)) { $("#xB", c).onclick = () => excl(b); $("#xA", c).onclick = () => excl(a); }
+}
+
 async function replaceDialog(i) {
   const P = S.proj, tm = byId(), cur = tm[P.set[i]];
   const { ids } = await api(`/api/set/suggest?root=${encodeURIComponent(P.root)}&pos=${i}`);
@@ -537,6 +651,11 @@ function renderExport() {
         <p class="hint">Un fichier XML que Rekordbox importe avec tes playlists. Sans hot cues ni beatgrid : Rekordbox refait l'analyse (BPM et clé mesurés sont dans les commentaires).</p>
         <div class="params">
           <label class="check"><input type="checkbox" id="xM" checked> XML pour cet ordinateur</label>
+          <div style="margin-left:24px"><label class="check"><input type="radio" name="xMode" id="xC" checked> Ajouter au XML commun (tous tes sets, toujours le même fichier)</label>
+            <label class="check"><input type="radio" name="xMode" id="xS"> XML séparé, seulement ce projet</label>
+            <div id="xCinfo" class="muted" style="font-size:12px"></div></div>
+          <div class="row" style="margin-left:24px;font-size:12px"><span class="muted">XML séparés et Windows dans :</span><code id="xOut">${esc(s.xml_out_dir || "dossier Export du projet")}</code>
+            <button class="btn small" id="xOutPick">Choisir…</button>${s.xml_out_dir ? `<button class="btn small" id="xOutReset">Par défaut</button>` : ""}</div>
           <label class="check"><input type="checkbox" id="xW"> XML pour Windows</label>
           <label class="field" id="xWr" style="margin-left:24px">Dossier sur le PC (le projet « ${esc(P.name)} » sera dedans)<input type="text" id="xWroot" value="${esc(s.windows_root || "C:/DJ Music")}"></label>
           <label class="check"><input type="checkbox" id="xU" checked> Playlists .m3u8</label>
@@ -603,12 +722,20 @@ function renderExport() {
   $("#uEj").onclick = async () => { await api("/api/usb/eject", { volume: vol() }); toast("Clé éjectée, tu peux la retirer."); loadUsb(); };
   $("#xGo").onclick = async () => {
     if ($("#xW").checked) S.state = await api("/api/settings", { windows_root: $("#xWroot").value.trim() || "C:/DJ Music" });
-    const r = await api("/api/export", { root: P.root, mac: $("#xM").checked, windows: $("#xW").checked, m3u: $("#xU").checked, html: $("#xH").checked });
+    const r = await api("/api/export", { root: P.root, out_dir: s.xml_out_dir || "", common: $("#xM").checked && $("#xC").checked, mac: $("#xM").checked, windows: $("#xW").checked, m3u: $("#xU").checked, html: $("#xH").checked });
     $("#xRes").innerHTML = `<div style="margin-top:14px">${r.files.map(f => `<div class="row" style="margin-bottom:6px"><span class="chip ok">créé</span><code>${esc(f.split("/").pop())}</code>
       <button class="btn small" data-f="${esc(f)}" data-a="reveal">Afficher dans ${FM()}</button>${f.endsWith(".html") ? `<button class="btn small" data-f="${esc(f)}" data-a="open">Ouvrir</button>` : ""}</div>`).join("")}</div>`;
     $$("#xRes button").forEach(b => b.onclick = () => api(`/api/${b.dataset.a}`, { path: b.dataset.f }));
-    toast("Export terminé.");
+    toast("Export terminé."); loadCommon();
   };
+  async function loadCommon() {
+    const c = await api("/api/export/common"), names = c.projects.map(r => r.split("/").pop());
+    $("#xCinfo").innerHTML = `Fichier : <code>${esc(c.path)}</code><br>${names.length ? `Dedans : ${c.projects.map((r, k) => `${esc(names[k])} <a href="#" data-r="${esc(r)}" title="Retirer du XML commun">✕</a>`).join(" · ")}` : "Encore vide."}`;
+    $$("#xCinfo a").forEach(a => a.onclick = async e => { e.preventDefault(); await api("/api/export/common/remove", { root: a.dataset.r }); toast("Retiré du XML commun."); loadCommon(); });
+  }
+  loadCommon();
+  $("#xOutPick").onclick = async () => { const [d] = await pickFolders(false); if (d) { S.state = await api("/api/settings", { xml_out_dir: d }); renderExport(); } };
+  if ($("#xOutReset")) $("#xOutReset").onclick = async () => { S.state = await api("/api/settings", { xml_out_dir: "" }); renderExport(); };
 }
 
 // ------------------------------------------------------------------ SoundCloud (tool)
@@ -783,7 +910,7 @@ const ageFr = d => {
 };
 const discAudio = (() => {
   const a = new Audio(); a.preload = "none"; let cur = null;
-  const mark = (url, st) => $$("#dList .dprev").forEach(b => { const on = b.dataset.url === url; b.textContent = on ? (st === "load" ? "…" : st === "play" ? "❚❚" : "▶") : "▶"; });
+  const mark = (url, st) => $$(".dprev").forEach(b => { const on = b.dataset.url === url; b.textContent = on ? (st === "load" ? "…" : st === "play" ? "❚❚" : "▶") : "▶"; });
   a.addEventListener("playing", () => mark(cur, "play")); a.addEventListener("pause", () => mark(cur, "pause"));
   a.addEventListener("waiting", () => mark(cur, "load"));
   a.addEventListener("ended", () => mark(cur, "pause"));

@@ -35,6 +35,77 @@ def transition_level(a, b):
     return "ok"
 
 
+def _fr(x, d=1):
+    return f"{x:.{d}f}".replace(".", ",")
+
+
+def _shift_key(k, s):
+    n = (int(k[:-1]) - 1 + 7 * s) % 12 + 1
+    return f"{n}{k[-1]}"
+
+
+def transition_info(a, b, pool=()):
+    """Explain a transition: level, why, tips, Key Shift on B and bridge tracks from `pool`."""
+    level = transition_level(a, b)
+    ka, kb, why, tips = a["camelot"], b["camelot"], [], []
+    kc = key_cost(ka, kb)
+    known = ka in KIDX and kb in KIDX
+    shift = None
+    if not known:
+        why.append("Tonalité inconnue pour l'un des deux morceaux : impossible de juger l'harmonie.")
+    else:
+        dn = (int(kb[:-1]) - int(ka[:-1])) % 12
+        same_l = ka[-1] == kb[-1]
+        if kc == 0: why.append(f"Même tonalité ({ka}) : fondu parfait.")
+        elif same_l and dn in (1, 11): why.append(f"{ka} → {kb} : voisines sur la roue ({'+' if dn == 1 else '-'}1), mélange fluide.")
+        elif dn == 0: why.append(f"{ka} → {kb} : relatif majeur/mineur, très compatible.")
+        elif same_l and dn == 2: why.append(f"{ka} → {kb} : +2 sur la roue, boost d'énergie.")
+        elif dn in (1, 11): why.append(f"{ka} → {kb} : diagonale, acceptable si les mélodies restent discrètes.")
+        elif same_l and dn == 7: why.append(f"{ka} → {kb} : +7 sur la roue, accord tendu mais jouable.")
+        else:
+            d = min(dn, 12 - dn) + (0 if same_l else 1)
+            why.append(f"Clés éloignées sur la roue ({ka} → {kb}, {d} crans).")
+        if kc >= 2:
+            for s in sorted((-2, -1, 1, 2), key=lambda v: (abs(v), -v)):
+                if key_cost(ka, _shift_key(kb, s)) <= 0.8:
+                    shift = s
+                    tips.append(f"Key Shift de {s:+d} sur « {b['title']} » → {_shift_key(kb, s)}, compatible.")
+                    break
+            if kc >= 9:
+                tips += ["Mixe sur les drums / l'intro sans mélodie, et coupe les médiums et les basses du morceau sortant.",
+                         "Fais une transition courte, ou un echo-out / cut à la fin d'une phrase."]
+            else:
+                tips.append("Garde le mélange court et baisse les médiums du morceau sortant pour éviter que les mélodies se frottent.")
+    db = b["bpm"] - a["bpm"]
+    pct = -db / b["bpm"] * 100 if b["bpm"] else 0
+    ratio = max(a["bpm"], b["bpm"]) / max(1e-9, min(a["bpm"], b["bpm"]))
+    if abs(pct) > 8:
+        t = f"{db:+.1f} BPM".replace(".", ",") + " : un mix en pitch n'est pas réaliste."
+        if abs(ratio - 2) < 0.15:
+            lo, hi = sorted((a["bpm"], b["bpm"]))
+            t += f" Mais {_fr(hi, 0)} ≈ 2 × {_fr(lo, 0)} : tu peux enchaîner en half-time."
+        why.append(t)
+        tips.append("Enchaîne par une coupure, un break ou un effet (echo, reverb) plutôt qu'un fondu.")
+    else:
+        why.append(f"{db:+.1f} BPM".replace(".", ",") + (f" : il faut pitcher de {pct:+.1f} %".replace(".", ",") + " sur le morceau entrant." if abs(db) >= 0.05 else " : tempos identiques."))
+        if db < -0.6:
+            tips.append("Baisse de tempo : fais-la pendant un break, ou baisse le pitch progressivement sur la fin du morceau précédent.")
+        if db > 2.1:
+            tips.append("Montée de tempo importante : mix rapide ou cut sur le temps 1 d'une phrase.")
+    if level == "ok":
+        tips.append("Pourquoi ça marche : tonalités compatibles et tempos proches, tu peux faire un long fondu sur 16 à 32 temps.")
+    bridges = []
+    ids = {a.get("id"), b.get("id")}
+    lo, hi = min(a["bpm"], b["bpm"]) - 1, max(a["bpm"], b["bpm"]) + 2
+    for x in pool:
+        if x.get("id") in ids or x.get("excluded") or not x.get("analysed", True) or not lo <= x["bpm"] <= hi:
+            continue
+        k1, k2 = key_cost(ka, x["camelot"]), key_cost(x["camelot"], kb)
+        if k1 <= 2 and k2 <= 2:
+            bridges.append((k1 + k2 + abs(x["bpm"] - a["bpm"]) / 4 + abs(x["bpm"] - b["bpm"]) / 4, x["id"]))
+    return {"level": level, "why": why, "tips": tips, "key_shift": shift, "bridges": [i for _, i in sorted(bridges)[:3]]}
+
+
 STRICTNESS = {"stricte": 3.5, "normale": 2.2, "souple": 1.0}
 
 
@@ -149,6 +220,51 @@ def build_set(tracks, duration_min=90, bpm_start=122, bpm_end=129, shape="progre
     if not done:  # library shorter than the target: take the longest path found
         return [pool.ids[i] for i in (beams[0][1] if beams else seq0)]
     return [pool.ids[i] for i in min(done, key=lambda x: x[0])[1]]
+
+
+# ------------------------------------------------------------ automatic set
+
+def auto_params(tracks, known_min=4):
+    """Pick set parameters from the tracks themselves and list what to leave out, with a French reason each."""
+    skip = {}
+    cand = []
+    for t in tracks:
+        if not t.get("analysed", True) or t.get("excluded"):
+            continue
+        why = ("extrait trop court" if t.get("short") else "doublon d'un autre morceau" if t.get("duplicate_in_set")
+               else "fichier abîmé" if t.get("health") == "bad" else None)
+        if why and not t.get("forced"):
+            skip[t["id"]] = why
+        else:
+            cand.append(t)
+    if not cand:
+        return {"params": {}, "skip": skip, "summary": {"kept": 0, "skipped": len(skip), "bpm": [0, 0], "duration": 0}}
+    # tempo group: the [lo, lo*1.08] window (at least 6 BPM wide) holding the most playing time
+    best = max(((sum(u["play"] for u in cand if t["bpm"] <= u["bpm"] <= max(t["bpm"] * 1.08, t["bpm"] + 6)), t["bpm"])
+                for t in cand), key=lambda x: (x[0], -x[1]))[1]
+    lo, hi = best, max(best * 1.08, best + 6)
+    kept = []
+    for t in cand:
+        if lo <= t["bpm"] <= hi or t.get("forced"):
+            kept.append(t)
+        else:
+            skip[t["id"]] = f"tempo hors du groupe ({t['bpm']:.0f} BPM, le set est à {lo:.0f}–{hi:.0f})"
+    # key isolates (unknown keys are left alone)
+    ok = [t for t in kept if t.get("forced") or t["camelot"] not in KIDX
+          or any(u is not t and key_cost(t["camelot"], u["camelot"]) <= 2.0 for u in kept)]
+    for t in kept:
+        if t not in ok:
+            skip[t["id"]] = f"clé isolée ({t['camelot']}), rien de compatible"
+    kept = ok
+    b = sorted(t["bpm"] for t in kept)
+    r = lambda x: round(x * 2) / 2
+    start, end = r(float(np.percentile(b, 10))), r(float(np.percentile(b, 90)))
+    mins = sum(t["play"] for t in kept) / 60
+    dur = max(20, int(mins // 5) * 5)
+    return {"params": {"duration": dur, "bpm_start": start, "bpm_end": end,
+                       "shape": "plateau" if end - start < 2 else "progressive", "strictness": "normale",
+                       "known_min": known_min},
+            "skip": skip, "summary": {"kept": len(kept), "skipped": len(skip), "bpm": [b[0], b[-1]], "duration": dur}}
 
 
 # ------------------------------------------------------------ ordering every track (extended set)

@@ -7,6 +7,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 from setbuilder import library, planner  # noqa: E402
 
 
+def test_null_chars_in_tags():
+    assert library.clean_text("Bad Bunny\x00J Balvin\x00") == "Bad Bunny, J Balvin"
+    assert "\x00" not in library.safe_filename("a\x00b - c")
+
+
 def test_split_name():
     assert library.split_name("01. Bad Bunny - DtMF (Official Video) [Free Download]") == ("Bad Bunny", "DtMF")
     assert library.split_name("03_karol_g_-_tusa_320kbps") == ("karol g", "tusa")
@@ -247,6 +252,100 @@ def test_discover_budget_many_seeds():
         d._entries, ai.discover_queries = old
     assert sum(c.startswith("scsearch20:") for c in calls) <= d.MAX_QUERIES
     assert sum(c.endswith("/recommended") for c in calls) <= d.MAX_RELATED
+
+
+def test_alternatives_filtering():
+    from setbuilder import discover as d, deezer
+    def e(u, t, dur):
+        return {"webpage_url": f"https://soundcloud.com/x/{u}", "title": t, "uploader": "up", "duration": dur}
+    fake = lambda q: [e("a", "Bad Bunny - Tusa (Remix)", 200), e("b", "Bad Bunny - Tusa", 60), e("c", "Other - Song", 200),
+                      e("d", "Bad Bunny - Tusa", 900), {"webpage_url": "https://x.com/y", "title": "Tusa", "duration": 200}]
+    r = d.alternatives("Bad Bunny", "Tusa", entries=fake)
+    assert [c["url"].rsplit("/", 1)[1] for c in r] == ["a"] and r[0]["artist"] == "Bad Bunny"
+    item = {"title": "Tusa", "artist": {"name": "Bad Bunny"}, "link": "https://deezer.com/t/1"}
+    assert deezer.find("Bad Bunny", "Tusa", search=lambda q: [item])["url"] == "https://deezer.com/t/1"
+    assert deezer.find("Bad Bunny", "Tusa", search=lambda q: []) is None
+
+
+def test_gain_for():
+    from setbuilder import fix
+    assert fix.gain_for(-14, -6, -9) == 5.0
+    assert fix.gain_for(-14, -2, -9) == 1.0          # true peak cap: -2 + 1 = -1 dBTP
+    assert fix.gain_for(-9.2, -3, -9) == 0           # under 0.5 dB: leave the file alone
+    assert fix.gain_for(-6, -0.5, -9) == -3.0        # lowering is never capped
+
+
+def _tone(path, db, ext_args=(), dur=3):
+    import subprocess
+    from setbuilder.config import which
+    subprocess.run([which("ffmpeg"), "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=f=440:d={dur}",
+                    "-af", f"volume={db}dB", *ext_args, str(path)], check=True)
+
+
+def test_normalize_and_repair(tmp_path=None):
+    import tempfile
+    from setbuilder import fix, quality
+    d = Path(tmp_path or tempfile.mkdtemp())
+    wav, bk = d / "a.wav", d / "Originaux"
+    _tone(wav, -30, ["-c:a", "pcm_s24le"])
+    r = fix.normalize(wav, -20, bk)
+    assert abs(fix.measure(wav)["lufs"] + 20) <= 1 and r["gain"] > 5
+    assert (bk / "a.wav").exists() and quality._probe(wav)["audio"]["codec_name"] == "pcm_s24le"
+    # mp3 content under a .wav name: remux gives it the right extension, the original is kept
+    mp3 = d / "b.mp3"
+    _tone(mp3, -10, ["-c:a", "libmp3lame", "-b:a", "320k"])
+    bad = d / "b2.wav"
+    mp3.rename(bad)
+    out = fix.repair(bad, bk)
+    assert out["method"] == "remux" and out["path"].endswith("b2.mp3") and (bk / "b2.wav").exists()
+    assert not any("extension" in t for _, t in out["after"])
+
+
+def test_fold_bpm():
+    from setbuilder.analysis import fold_bpm
+    assert fold_bpm(86.96) == 174 and fold_bpm(172.27) == 172.27 and fold_bpm(64.0) == 128
+    assert fold_bpm(95.0) == 95 and fold_bpm(128.04) == 128 and fold_bpm(256.1) == 128 and fold_bpm(140) == 140
+
+
+def test_auto_params():
+    n = [0]
+    def mk(bpm, key, **kw):
+        n[0] += 1
+        return {"id": f"t{n[0]}", "bpm": bpm, "camelot": key, "play": 300, "analysed": True, **kw}
+    dnb = [mk(170 + i % 5, ["8A", "9A", "8B", "7A"][i % 4]) for i in range(16)]
+    house = [mk(128, "8A"), mk(128, "9A")]
+    iso, forced = mk(172, "3B"), mk(128, "11A", forced=True)
+    short = mk(172, "8A", short=True)
+    r = planner.auto_params(dnb + house + [iso, forced, short])
+    sk = r["skip"]
+    assert all(h["id"] in sk and "tempo" in sk[h["id"]] for h in house)
+    assert "clé isolée" in sk[iso["id"]] and forced["id"] not in sk and "court" in sk[short["id"]]
+    p = r["params"]
+    assert 170 <= p["bpm_start"] <= p["bpm_end"] <= 174 and p["duration"] >= 20 and r["summary"]["kept"] == 17
+
+
+def test_transition_info():
+    from setbuilder.planner import transition_info
+    mk = lambda i, k, b: {"id": i, "title": i, "camelot": k, "bpm": b, "analysed": True}
+    c = transition_info(mk("a", "8A", 124), mk("b", "3B", 124), [mk("x", "8A", 124)])
+    assert c["level"] == "clash" and c["key_shift"] is not None and any("crans" in w for w in c["why"])
+    o = transition_info(mk("a", "8A", 124), mk("b", "9A", 125), [])
+    assert o["level"] == "ok" and o["key_shift"] is None and o["tips"]
+
+
+def test_rekordbox_xml_multi():
+    import tempfile, types, xml.etree.ElementTree as ET
+    from pathlib import Path
+    from setbuilder.export import rekordbox_xml_multi
+    d = Path(tempfile.mkdtemp()); entries = []
+    for name in ("A", "B"):
+        (d / name).mkdir(); (d / name / "x.mp3").write_bytes(b"0")
+        p = types.SimpleNamespace(root=d / name, data={"name": name})
+        entries.append((p, [{"id": "t1", "file": "x.mp3", "title": "x", "artist": ""}], [("01 - SET", ["t1"])]))
+    rekordbox_xml_multi(entries, d / "c.xml")
+    x = ET.parse(d / "c.xml").getroot()
+    assert [t.get("TrackID") for t in x.iter("TRACK") if t.get("TrackID")] == ["1", "2"]
+    assert [[k.get("Key") for k in f.iter("TRACK")] for f in x.find("PLAYLISTS/NODE")] == [["1"], ["2"]]
 
 
 if __name__ == "__main__":

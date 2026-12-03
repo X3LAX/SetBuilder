@@ -50,6 +50,17 @@ def save_cache(c):
     tmp.replace(CACHE_FILE)
 
 
+def fold_bpm(raw, lo=89.0, hi=178.0):
+    """Octave errors: detectors often report half (DnB 174 -> 87) or double tempo.
+    Window 89-178 keeps reggaeton (90-100), house, techno and DnB (170-177) at their real tempo."""
+    bpm = float(raw or 0)
+    while 0 < bpm < lo: bpm *= 2
+    while bpm >= hi: bpm /= 2
+    if abs(bpm - round(bpm)) < 0.25:  # club tracks are produced at whole-number tempos
+        bpm = float(round(bpm))
+    return round(bpm, 2)
+
+
 def _envelope(audio, np):
     # loudness curve in 4 s windows -> where the track gets busy (drop) and the intro length
     win = 44100 * 4
@@ -67,10 +78,7 @@ def _analyze_librosa(audio, bpm_min, bpm_max):
     tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
     bpm = float(np.atleast_1d(tempo)[0])
     raw = bpm
-    while 0 < bpm < bpm_min: bpm *= 2
-    while bpm > bpm_max: bpm /= 2
-    if abs(bpm - round(bpm)) < 0.25:
-        bpm = float(round(bpm))
+    bpm = fold_bpm(raw)
     beats = librosa.frames_to_time(beat_frames, sr=sr)
     chroma = librosa.feature.chroma_cqt(y=y, sr=sr).mean(axis=1)
     best = (-2.0, "C", "major")
@@ -113,10 +121,7 @@ def analyze_file(path, bpm_min=100, bpm_max=150):
     import essentia.standard as es
     bpm, beats, conf, _, _ = es.RhythmExtractor2013(method="multifeature")(audio)
     raw = float(bpm)
-    while bpm < bpm_min: bpm *= 2
-    while bpm > bpm_max: bpm /= 2
-    if abs(bpm - round(bpm)) < 0.25:  # club tracks are produced at whole-number tempos
-        bpm = float(round(bpm))
+    bpm = fold_bpm(raw)
     key, scale, strength = es.KeyExtractor(profileType="edma")(audio)
 
     body = audio[int(len(audio) * 0.15):int(len(audio) * 0.85)]

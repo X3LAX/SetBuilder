@@ -118,6 +118,28 @@ def official(artist, title, client=None, search=None):
     return False
 
 
+def find(artist, title, search=None):
+    """{'title', 'url'} of the official Deezer release, or None (not found / unknown / quota)."""
+    got = []
+
+    def grab(q):
+        if search:
+            items = search(q)
+        else:
+            with httpx.Client(timeout=8) as c:
+                items = _search(c, q)
+        got.extend(items or [])
+        return items
+    try:
+        if not official(artist, title, search=grab):
+            return None
+    except Quota:
+        return None
+    want = core_title(title)
+    hit = next((i for i in got if want in core_title(i.get("title", "")) or core_title(i.get("title", "")) in want), None)
+    return {"title": f"{hit['artist']['name']} - {hit['title']}", "url": hit.get("link", "")} if hit else None
+
+
 def check_many(pairs, budget=15, workers=5, search=None, progress=lambda i, n, m: None):
     """pairs: [(artist, title)]. Returns ({index: True/False}, answered). Cached 30 days. On a quota answer,
     waits <= 1 s once, retries, then gives up: the rest stays unknown."""
